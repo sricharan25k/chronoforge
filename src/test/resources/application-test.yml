@@ -1,0 +1,12 @@
+chronoforge:
+  scheduler:
+    poll-interval-ms: 999999999   # effectively disable auto-polling in tests
+    batch-size: 10
+    lease-duration-seconds: 30
+    worker-instance-id: test-instance
+
+logging:
+  level:
+    com.chronoforge: INFO
+    org.springframework: WARN
+    org.testcontainers: WARN

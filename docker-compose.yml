@@ -1,0 +1,135 @@
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  chronoforge_net:
+    driver: bridge
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — the coordination layer
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:18-alpine
+    container_name: chronoforge-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: chronoforge
+      POSTGRES_PASSWORD: chronoforge_secret
+      POSTGRES_DB: chronoforge
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+
+    ports:
+      - "5432:5432"
+
+    networks:
+      - chronoforge_net
+
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U chronoforge || exit 1" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+    command: >
+      postgres
+        -c shared_buffers=256MB
+        -c max_connections=100
+        -c work_mem=8MB
+        -c maintenance_work_mem=128MB
+        -c effective_cache_size=512MB
+        -c wal_buffers=16MB
+        -c synchronous_commit=on
+        -c max_wal_size=1GB
+        -c min_wal_size=80MB
+        -c checkpoint_completion_target=0.9
+        -c random_page_cost=1.1
+        -c log_min_duration_statement=1000
+        -c log_checkpoints=on
+        -c log_connections=off
+        -c log_disconnections=off
+
+  # ---------------------------------------------------------------------------
+  # ChronoForge Application
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+
+    container_name: chronoforge-app
+    restart: unless-stopped
+
+    # Do not start until PostgreSQL passes its health check.
+    # Without this, Flyway migration fails on startup.
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    environment:
+      # DataSource
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/chronoforge
+      SPRING_DATASOURCE_USERNAME: chronoforge
+      SPRING_DATASOURCE_PASSWORD: chronoforge_secret
+
+      # JPA
+      SPRING_JPA_SHOW_SQL: "false"
+      SPRING_JPA_HIBERNATE_DDL_AUTO: validate
+
+      # Flyway
+      SPRING_FLYWAY_ENABLED: "true"
+
+      # Scheduler
+      CHRONOFORGE_SCHEDULER_POLL_INTERVAL_MS: 2000
+      CHRONOFORGE_SCHEDULER_BATCH_SIZE: 10
+      CHRONOFORGE_SCHEDULER_LEASE_DURATION_SECONDS: 30
+      # Docker sets HOSTNAME to container ID — uniquely identifies this instance
+
+
+      # Actuator
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,info,prometheus,metrics
+      MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: always
+      MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+
+      MANAGEMENT_HEALTH_LIVENESSSTATE_ENABLED: "true"
+      MANAGEMENT_HEALTH_READINESSSTATE_ENABLED: "true"
+
+      # JVM
+      JAVA_OPTS: >-
+        -XX:+UseContainerSupport
+        -XX:MaxRAMPercentage=75.0
+        -XX:+ExitOnOutOfMemoryError
+        -Djava.security.egd=file:/dev/./urandom
+
+    ports:
+      - "8080:8080"
+
+    networks:
+      - chronoforge_net
+
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health/readiness | grep UP || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+          cpus: "0.75"
+        reservations:
+          memory: 512m
+          cpus: "0.25"
+
+    # Allow in-flight jobs to complete — matches AsyncConfig.setAwaitTerminationSeconds(60)
+    stop_grace_period: 70s
